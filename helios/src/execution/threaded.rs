@@ -32,6 +32,9 @@ use std::{
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const HANDOFF_POLL: Duration = Duration::from_micros(500);
+/// Brief spin-yield window before a peer `rank_loop` with in-flight frames parks on
+/// `DispatchRing::idle_wake`, keeping back-to-back 2-deep pipelined submissions lock-free.
+const INFLIGHT_HANDOFF_SPIN: Duration = Duration::from_micros(30);
 const STACK_UPLOAD_CAPACITY: usize = 64;
 const MAX_RANKS: usize = 16;
 
@@ -276,6 +279,12 @@ enum LoopEvent {
     Step,
     MigrateKvPages,
     Drain,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InflightPark {
+    Slept,
+    EventReady,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -540,8 +549,44 @@ impl DispatchRing {
         self.drain.0.load(Ordering::SeqCst)
     }
 
-    fn has_step(&self, next_epoch: u64) -> bool {
-        self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch
+    /// Parks a peer rank thread on `idle_wake` for at most `timeout` while GPU frames are in
+    /// flight. `prepare_step`, `publish_migration`, and `request_drain` all perform a `SeqCst`
+    /// store before checking `parked`, which is paired here with `parked.fetch_add(1, SeqCst)`
+    /// followed by `SeqCst` re-reads under `idle_lock`, so pipelined submissions and drains wake
+    /// parked peers immediately without lost wakeups or uninterruptible sleeps.
+    fn park_until_event_or_timeout(
+        &self,
+        next_epoch: u64,
+        next_migration: u64,
+        timeout: Duration,
+    ) -> InflightPark {
+        if self.poll_loop_event(next_epoch, next_migration).is_some() {
+            return InflightPark::EventReady;
+        }
+        let guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.parked.0.fetch_add(1, Ordering::SeqCst);
+        let ready = self.drain.0.load(Ordering::SeqCst)
+            || self.prepare_epoch.0.load(Ordering::SeqCst) >= next_epoch
+            || self.migration_epoch.0.load(Ordering::SeqCst) >= next_migration;
+        if ready {
+            self.parked.0.fetch_sub(1, Ordering::Release);
+            return InflightPark::EventReady;
+        }
+        let (_guard, _) = self
+            .idle_wake
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        self.parked.0.fetch_sub(1, Ordering::Release);
+        InflightPark::Slept
+    }
+
+    /// Wakes any peer parked in `park_until_event_or_timeout` (e.g. when rank zero completes a
+    /// collective frame ahead of a peer's predicted wait slice or begins draining on `close`).
+    fn wake_parked(&self) {
+        if self.parked.0.load(Ordering::SeqCst) != 0 {
+            let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.idle_wake.notify_all();
+        }
     }
 
     fn publish_migration(
@@ -978,6 +1023,12 @@ trait ThreadedRankEngine {
     fn migration_in_flight(&self) -> bool {
         false
     }
+    fn park(&self) -> bool {
+        false
+    }
+    fn park_wait_budget(&self) -> Option<Duration> {
+        None
+    }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
 }
@@ -988,6 +1039,12 @@ impl ThreadedRankEngine for GraphExecutor {
     }
     fn outstanding(&self) -> usize {
         GraphExecutor::outstanding(self)
+    }
+    fn park(&self) -> bool {
+        GraphExecutor::park(self)
+    }
+    fn park_wait_budget(&self) -> Option<Duration> {
+        GraphExecutor::park_wait_budget(self)
     }
     fn can_submit(&self, grammar: bool) -> bool {
         GraphExecutor::can_submit(self, grammar)
@@ -1305,7 +1362,12 @@ impl ThreadedExecutor {
     pub fn outstanding(&self) -> usize {
         self.0.outstanding()
     }
-    #[cfg(test)]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[inline]
+    pub fn park(&self) -> bool {
+        self.0.park()
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     #[inline]
     pub fn can_submit(&self, grammar: bool) -> bool {
         self.0.can_submit(grammar)
@@ -1399,7 +1461,15 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     fn outstanding(&self) -> usize {
         self.pending.len()
     }
-    #[cfg(test)]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn park(&self) -> bool {
+        // Never park rank zero on frame N+1 while frame N is already locally complete and only
+        // waiting on peer completion replies.
+        self.pending
+            .front()
+            .is_some_and(|frame| frame.completions[0].is_none())
+            && self.local.park()
+    }
     fn can_submit(&self, grammar: bool) -> bool {
         self.poison.is_none()
             && self.shutdown.is_none()
@@ -1775,6 +1845,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             )));
         }
         if let Some(completion) = self.local.poll()? {
+            self.ring.wake_parked();
             protocol::record_local_completion(&mut self.pending, completion)?;
         }
         self.drain_peer_replies()?;
@@ -1810,6 +1881,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         // every rank cleanly but reports the copy error in `Shutdown::error`.
         let mut migration_error = None;
         let result = (|| {
+            if !self.pending.is_empty() {
+                self.ring.wake_parked();
+            }
             while !self.pending.is_empty() || self.migration.is_some() {
                 if !self.pending.is_empty() {
                     self.poll()?;
@@ -2202,6 +2276,8 @@ fn rank_loop<E: ThreadedRankEngine>(
     // Serving phase: lock-free Prepare -> Ready -> Commit/Cancel step dispatch over DispatchRing.
     let mut next_epoch = 1u64;
     let mut next_migration = 1u64;
+    let mut idle_polls = 0u32;
+    let mut idle_since: Option<Instant> = None;
     loop {
         let event = if executor.outstanding() == 0 && !executor.migration_in_flight() {
             Some(ring.wait_loop_event(next_epoch, next_migration))
@@ -2300,9 +2376,11 @@ fn rank_loop<E: ThreadedRankEngine>(
             }
             None => {}
         }
+        let mut progressed = event.is_some();
         if let Some(completion) = executor.poll()? {
             started.pop_front();
             send(Reply::Complete(completion))?;
+            progressed = true;
         }
         if let Some(outcome) = poll_rank_migration(executor) {
             let undrained = undrained_migration_error(&outcome);
@@ -2324,14 +2402,40 @@ fn rank_loop<E: ThreadedRankEngine>(
                 return Err(error);
             }
             sent?;
+            progressed = true;
         }
-        if started.front().is_some_and(|time| time.elapsed() > timeout) {
-            return Err(invalid("rank graph completion deadline expired"));
+        if progressed {
+            idle_polls = 0;
+            idle_since = None;
+        } else {
+            idle_polls = idle_polls.wrapping_add(1);
         }
-        if (executor.outstanding() != 0 || executor.migration_in_flight())
-            && !ring.has_step(next_epoch)
-        {
+        let mut parked = false;
+        if !progressed && executor.outstanding() != 0 {
+            let since = *idle_since.get_or_insert_with(Instant::now);
+            let mut event_ready = false;
+            if since.elapsed() >= INFLIGHT_HANDOFF_SPIN
+                && let Some(budget) = executor.park_wait_budget()
+            {
+                match ring.park_until_event_or_timeout(next_epoch, next_migration, budget) {
+                    InflightPark::Slept => parked = true,
+                    InflightPark::EventReady => event_ready = true,
+                }
+            }
+            if !parked && !event_ready {
+                std::hint::spin_loop();
+                thread::yield_now();
+            }
+        } else if !progressed && executor.migration_in_flight() {
             thread::yield_now();
+        }
+        // Check completion deadline on every progress or park wake (~100-500 us) and every 64
+        // unparked yield iterations (~25 us) so hung ranks fail promptly without polling the
+        // clock on every spin iteration.
+        if (progressed || parked || (idle_polls & 0x3f) == 0)
+            && started.front().is_some_and(|time| time.elapsed() > timeout)
+        {
+            return Err(invalid("rank graph completion deadline expired"));
         }
     }
 }
